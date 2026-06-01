@@ -11,8 +11,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&display=swap" rel="stylesheet" />
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js" integrity="sha384-JcnsjUPPylna1s1fvi1u12X5qjY5OL56iySh75FdtrwhO/SWXgMjoVqcKyIIWOLk" crossorigin="anonymous"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js" integrity="sha384-fCAW/rDWORTbQXSiB7mOg0QtQ5c+r0f544y6XoKjuVva0nMBlCpNUjiFeG5iMdS3" crossorigin="anonymous"></script>
   <style>
     :root {
       --bg: #060a12;
@@ -1119,7 +1119,7 @@ function renderTxItem(tx, showDelete = true) {
       <div class="tx-info">
         <div class="tx-desc">${escHtml(tx.description)}</div>
         <div class="tx-meta">
-          <span class="tx-category">${cat?.name || tx.category}</span>
+          <span class="tx-category">${escHtml(cat?.name || tx.category)}</span>
           <span class="tx-date">· ${formatDate(tx.date)}</span>
           ${tx.note ? `<span class="tx-date">· ${escHtml(tx.note)}</span>` : ''}
         </div>
@@ -1159,7 +1159,7 @@ function updateFilterOptions() {
   const currentCat = catSel.value;
   const allCats = [...settings.categories.income, ...settings.categories.expense];
   catSel.innerHTML = '<option value="all">Semua Kategori</option>' +
-    allCats.map(c => `<option value="${c.id}">${c.emoji} ${c.name}</option>`).join('');
+    allCats.map(c => `<option value="${escHtml(c.id)}">${escHtml(c.emoji)} ${escHtml(c.name)}</option>`).join('');
   catSel.value = currentCat;
 
   // Months
@@ -1222,7 +1222,7 @@ function renderCategoryChart(type, txs, elId, total) {
     const pct = total ? Math.round((amount / total) * 100) : 0;
     return `
       <div class="bar-row">
-        <div class="bar-label">${cat?.emoji || ''} ${cat?.name || catId}</div>
+        <div class="bar-label">${escHtml(cat?.emoji || '')} ${escHtml(cat?.name || catId)}</div>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${color}"></div></div>
         <div class="bar-value">${formatAmount(amount)}</div>
       </div>
@@ -1327,7 +1327,7 @@ function setType(type) {
 function populateCategorySelect() {
   const sel = document.getElementById('tx-category');
   sel.innerHTML = settings.categories[currentType].map(c =>
-    `<option value="${c.id}">${c.emoji} ${c.name}</option>`
+    `<option value="${escHtml(c.id)}">${escHtml(c.emoji)} ${escHtml(c.name)}</option>`
   ).join('');
 }
 
@@ -1660,23 +1660,62 @@ function exportJSON() {
   showToast('Data berhasil diekspor', 'success');
 }
 
+function sanitizeTransaction(tx) {
+  if (!tx || typeof tx !== 'object') return null;
+  const id = typeof tx.id === 'string' ? tx.id.slice(0, 64) : null;
+  const type = tx.type === 'income' || tx.type === 'expense' ? tx.type : null;
+  const amount = typeof tx.amount === 'number' && isFinite(tx.amount) && tx.amount >= 0 ? tx.amount : null;
+  const description = typeof tx.description === 'string' ? tx.description.slice(0, 200) : null;
+  const category = typeof tx.category === 'string' ? tx.category.slice(0, 64) : null;
+  const date = typeof tx.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tx.date) ? tx.date : null;
+  const note = typeof tx.note === 'string' ? tx.note.slice(0, 500) : '';
+  const createdAt = typeof tx.createdAt === 'string' ? tx.createdAt.slice(0, 30) : new Date().toISOString();
+  if (!id || !type || amount === null || !description || !category || !date) return null;
+  return { id, type, amount, description, category, date, note, createdAt };
+}
+
+function sanitizeSettings(imported) {
+  if (!imported || typeof imported !== 'object') return null;
+  const safe = {};
+  if (typeof imported.userName === 'string') safe.userName = imported.userName.slice(0, 100);
+  if (imported.currency === 'IDR' || imported.currency === 'USD' || imported.currency === 'SGD') safe.currency = imported.currency;
+  if (imported.categories && typeof imported.categories === 'object') {
+    safe.categories = {};
+    for (const type of ['income', 'expense']) {
+      if (Array.isArray(imported.categories[type])) {
+        safe.categories[type] = imported.categories[type]
+          .filter(c => c && typeof c === 'object' && typeof c.id === 'string' && typeof c.name === 'string')
+          .map(c => ({ id: c.id.slice(0, 64), name: c.name.slice(0, 50), emoji: (typeof c.emoji === 'string' ? c.emoji.slice(0, 8) : '') }))
+          .slice(0, 50);
+      }
+    }
+  }
+  return safe;
+}
+
 async function importJSON(e) {
   const file = e.target.files[0];
   if (!file) return;
   try {
+    if (file.size > 10 * 1024 * 1024) throw new Error('File terlalu besar (maks 10MB)');
     const text = await file.text();
     const data = JSON.parse(text);
-    if (!data.transactions) throw new Error('Format tidak valid');
-    if (!confirm(`Impor ${data.transactions.length} transaksi? Data yang ada akan ditambahkan (bukan diganti).`)) return;
+    if (!Array.isArray(data.transactions)) throw new Error('Format tidak valid');
+    const sanitized = data.transactions.map(sanitizeTransaction).filter(Boolean);
+    if (sanitized.length === 0) throw new Error('Tidak ada transaksi valid ditemukan');
+    if (!confirm(`Impor ${sanitized.length} transaksi? Data yang ada akan ditambahkan (bukan diganti).`)) return;
     await dbClear('transactions');
-    for (const tx of data.transactions) await dbPut('transactions', tx);
+    for (const tx of sanitized) await dbPut('transactions', tx);
     if (data.settings) {
-      settings = { ...settings, ...data.settings };
-      await saveSettings();
+      const safeSettings = sanitizeSettings(data.settings);
+      if (safeSettings) {
+        settings = { ...settings, ...safeSettings };
+        await saveSettings();
+      }
     }
     await loadData();
     renderAll();
-    showToast(`${data.transactions.length} transaksi berhasil diimpor`, 'success');
+    showToast(`${sanitized.length} transaksi berhasil diimpor`, 'success');
   } catch (err) {
     showToast('Gagal mengimpor: ' + err.message, 'error');
   }
@@ -1707,7 +1746,7 @@ function showToast(msg, type = 'info') {
   const icons = { success: '✅', error: '❌', info: 'ℹ️' };
   const t = document.createElement('div');
   t.className = `toast ${type}`;
-  t.innerHTML = `<span>${icons[type]}</span> ${msg}`;
+  t.innerHTML = `<span>${icons[type]}</span> ${escHtml(msg)}`;
   document.getElementById('toast-container').appendChild(t);
   setTimeout(() => { t.style.opacity = '0'; t.style.transform = 'translateX(20px)'; t.style.transition = '0.3s'; setTimeout(() => t.remove(), 300); }, 3000);
 }
