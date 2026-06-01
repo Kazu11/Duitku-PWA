@@ -13,6 +13,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&display=swap" rel="stylesheet" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     :root {
       --bg: #060a12;
@@ -767,6 +768,32 @@
     <!-- ===== PENGATURAN PAGE ===== -->
     <div class="page" id="page-pengaturan">
       <div class="settings-section">
+        <div class="settings-section-title">Cloud Sync & WhatsApp</div>
+        <div class="settings-item">
+          <div>
+            <div class="settings-item-label">Supabase URL</div>
+          </div>
+          <input class="form-input" id="sb-url" placeholder="https://xyz.supabase.co" style="width:200px" oninput="saveSetting('supabaseUrl', this.value)" />
+        </div>
+        <div class="settings-item">
+          <div>
+            <div class="settings-item-label">Supabase Anon Key</div>
+          </div>
+          <input class="form-input" id="sb-key" type="password" placeholder="ey..." style="width:200px" oninput="saveSetting('supabaseKey', this.value)" />
+        </div>
+        <div class="settings-item">
+          <div>
+            <div class="settings-item-label">Nomor WhatsApp</div>
+            <div class="settings-item-desc">Gunakan format 628...</div>
+          </div>
+          <input class="form-input" id="wa-number" placeholder="628123456789" style="width:200px" oninput="saveSetting('whatsappNumber', this.value)" />
+        </div>
+        <div class="settings-item">
+          <button class="btn btn-primary" onclick="testCloudSync()">🔄 Hubungkan & Sinkron</button>
+        </div>
+      </div>
+
+      <div class="settings-section">
         <div class="settings-section-title">Profil</div>
         <div class="settings-item">
           <div>
@@ -987,6 +1014,9 @@ function dbClear(store) {
 // =============================================
 // APP STATE
 // =============================================
+let supabase;
+let cloudEnabled = false;
+
 let transactions = [];
 let settings = {
   userName: '',
@@ -1018,15 +1048,41 @@ let currentType = 'expense';
 // =============================================
 // STORAGE HELPERS
 // =============================================
+async function initSupabase() {
+  if (settings.supabaseUrl && settings.supabaseKey) {
+    supabase = window.supabase.createClient(settings.supabaseUrl, settings.supabaseKey);
+    cloudEnabled = true;
+    return true;
+  }
+  cloudEnabled = false;
+  return false;
+}
+
 async function loadData() {
   try {
-    const txs = await dbGetAll('transactions');
-    transactions = txs.sort((a, b) => new Date(b.date) - new Date(a.date));
-
     const savedSettings = await dbGet('settings', 'appSettings');
     if (savedSettings) {
       settings = { ...settings, ...savedSettings };
     }
+
+    await initSupabase();
+
+    if (cloudEnabled && settings.whatsappNumber) {
+      // Sync from Cloud
+      const { data: profile } = await supabase.from('profiles').select('id').eq('whatsapp_number', settings.whatsappNumber).single();
+      if (profile) {
+        const { data: cloudTxs } = await supabase.from('transactions').select('*').eq('profile_id', profile.id).order('date', { ascending: false });
+        if (cloudTxs) {
+          for (const tx of cloudTxs) {
+            delete tx.profile_id;
+            await dbPut('transactions', tx);
+          }
+        }
+      }
+    }
+
+    const txs = await dbGetAll('transactions');
+    transactions = txs.sort((a, b) => new Date(b.date) - new Date(a.date));
   } catch (e) {
     console.warn('Load error, using defaults:', e);
   }
@@ -1243,6 +1299,9 @@ function changeMonth(dir) {
 function renderSettings() {
   document.getElementById('user-name').value = settings.userName || '';
   document.getElementById('currency-select').value = settings.currency || 'IDR';
+  document.getElementById('sb-url').value = settings.supabaseUrl || '';
+  document.getElementById('sb-key').value = settings.supabaseKey || '';
+  document.getElementById('wa-number').value = settings.whatsappNumber || '';
 
   const list = document.getElementById('category-list');
   const allCats = [
@@ -1354,20 +1413,48 @@ async function saveTransaction() {
     createdAt: new Date().toISOString()
   };
 
-  if (editId) {
-    await dbPut('transactions', tx);
-    const idx = transactions.findIndex(t => t.id === editId);
-    if (idx !== -1) transactions[idx] = tx;
-    showToast('Transaksi diperbarui', 'success');
-  } else {
-    await dbPut('transactions', tx);
-    transactions.unshift(tx);
-    showToast((currentType === 'income' ? 'Pemasukan' : 'Pengeluaran') + ' berhasil ditambahkan', 'success');
+  try {
+    if (editId) {
+      await dbPut('transactions', tx);
+      const idx = transactions.findIndex(t => t.id === editId);
+      if (idx !== -1) transactions[idx] = tx;
+      showToast('Transaksi diperbarui', 'success');
+    } else {
+      await dbPut('transactions', tx);
+      transactions.unshift(tx);
+      showToast((currentType === 'income' ? 'Pemasukan' : 'Pengeluaran') + ' berhasil ditambahkan', 'success');
+    }
+
+    if (cloudEnabled && settings.whatsappNumber) {
+      const { data: profile } = await supabase.from('profiles').select('id').eq('whatsapp_number', settings.whatsappNumber).single();
+      if (profile) {
+        await supabase.from('transactions').upsert({ ...tx, profile_id: profile.id });
+      }
+    }
+  } catch (e) {
+    console.error('Save error:', e);
+    showToast('Berhasil simpan lokal, gagal sinkron cloud', 'info');
   }
 
   transactions.sort((a, b) => new Date(b.date) - new Date(a.date));
   closeModal();
   renderAll();
+}
+
+async function deleteTransaction(id) {
+  if (!confirm('Hapus transaksi ini?')) return;
+  try {
+    await dbDelete('transactions', id);
+    if (cloudEnabled) {
+      await supabase.from('transactions').delete().eq('id', id);
+    }
+    transactions = transactions.filter(t => t.id !== id);
+    renderAll();
+    showToast('Transaksi dihapus', 'info');
+  } catch (e) {
+    console.error('Delete error:', e);
+    showToast('Gagal menghapus dari cloud', 'error');
+  }
 }
 
 function editTransaction(id) {
@@ -1386,12 +1473,30 @@ function editTransaction(id) {
   document.getElementById('tx-modal').classList.add('open');
 }
 
-async function deleteTransaction(id) {
-  if (!confirm('Hapus transaksi ini?')) return;
-  await dbDelete('transactions', id);
-  transactions = transactions.filter(t => t.id !== id);
-  renderAll();
-  showToast('Transaksi dihapus', 'info');
+async function testCloudSync() {
+  const url = document.getElementById('sb-url').value;
+  const key = document.getElementById('sb-key').value;
+  const wa = document.getElementById('wa-number').value;
+
+  if (!url || !key || !wa) return showToast('Harap isi semua data cloud', 'error');
+
+  try {
+    const tempClient = window.supabase.createClient(url, key);
+    let { data: profile, error } = await tempClient.from('profiles').select('id').eq('whatsapp_number', wa).single();
+
+    if (error && error.code === 'PGRST116') {
+      const { data: newP, error: e2 } = await tempClient.from('profiles').insert([{ whatsapp_number: wa, user_name: settings.userName }]).select().single();
+      if (e2) throw e2;
+      profile = newP;
+    } else if (error) throw error;
+
+    showToast('Terhubung ke Supabase!', 'success');
+    await loadData();
+    renderAll();
+  } catch (e) {
+    console.error(e);
+    showToast('Gagal terhubung: ' + e.message, 'error');
+  }
 }
 
 // =============================================
